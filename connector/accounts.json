@@ -1,0 +1,22 @@
+{
+  "connector.class": "io.debezium.connector.postgresql.PostgresConnector",
+  "database.hostname": "postgres",
+  "database.port": "5432",
+  "database.user": "app",
+  "database.password": "app",
+  "database.dbname": "shop",
+  "topic.prefix": "cdc",
+  "table.include.list": "public.accounts",
+  "plugin.name": "pgoutput",
+  "slot.name": "accounts_slot",
+  "snapshot.mode": "initial",
+  "key.converter": "org.apache.kafka.connect.json.JsonConverter",
+  "key.converter.schemas.enable": "false",
+  "value.converter": "org.apache.kafka.connect.json.JsonConverter",
+  "value.converter.schemas.enable": "false",
+  "transforms": "unwrap",
+  "transforms.unwrap.type": "io.debezium.transforms.ExtractNewRecordState",
+  "transforms.unwrap.add.fields": "op,source.ts_ms,source.lsn",
+  "transforms.unwrap.delete.handling.mode": "rewrite",
+  "transforms.unwrap.drop.tombstones": "true"
+}

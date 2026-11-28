@@ -1,0 +1,121 @@
+services:
+  postgres:
+    image: quay.io/debezium/postgres:16
+    environment:
+      POSTGRES_USER: app
+      POSTGRES_PASSWORD: app
+      POSTGRES_DB: shop
+    ports: ["5432:5432"]
+    volumes:
+      - ./postgres/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U app -d shop"]
+      interval: 5s
+      retries: 20
+
+  kafka:
+    image: apache/kafka:3.8.0
+    environment:
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:9093
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+    ports: ["9092:9092"]
+
+  connect:
+    image: quay.io/debezium/connect:2.7
+    depends_on: [kafka, postgres]
+    environment:
+      BOOTSTRAP_SERVERS: kafka:9092
+      GROUP_ID: connect-1
+      CONFIG_STORAGE_TOPIC: connect_configs
+      OFFSET_STORAGE_TOPIC: connect_offsets
+      STATUS_STORAGE_TOPIC: connect_statuses
+    ports: ["8083:8083"]
+
+  connector-init:
+    image: curlimages/curl:8.10.1
+    depends_on: [connect]
+    volumes:
+      - ./connector/accounts.json:/accounts.json:ro
+    entrypoint:
+      - sh
+      - -c
+      - |
+        until curl -sf http://connect:8083/connectors; do echo "waiting for Kafka Connect"; sleep 5; done
+        curl -fsS -X PUT -H 'Content-Type: application/json' --data-binary @/accounts.json http://connect:8083/connectors/accounts-cdc/config
+    restart: "no"
+
+  minio:
+    image: bitnamilegacy/minio:latest
+    user: "0:0"
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: admin
+      MINIO_ROOT_PASSWORD: password
+    ports: ["9000:9000", "9001:9001"]
+    volumes: [minio-data:/data]
+
+  minio-init:
+    image: bitnamilegacy/minio-client:latest
+    depends_on: [minio]
+    entrypoint: >
+      sh -c "until mc alias set local http://minio:9000 admin password; do sleep 2; done;
+             mc mb -p local/warehouse; echo bucket ready"
+    restart: "no"
+
+  iceberg-rest:
+    image: tabulario/iceberg-rest:1.6.0
+    depends_on: [minio-init]
+    environment:
+      AWS_ACCESS_KEY_ID: admin
+      AWS_SECRET_ACCESS_KEY: password
+      AWS_REGION: us-east-1
+      CATALOG_WAREHOUSE: s3://warehouse/
+      CATALOG_IO__IMPL: org.apache.iceberg.aws.s3.S3FileIO
+      CATALOG_S3_ENDPOINT: http://minio:9000
+      CATALOG_S3_PATH__STYLE__ACCESS: "true"
+    ports: ["8181:8181"]
+
+  spark-scd2:
+    image: apache/spark:3.5.3
+    user: "0:0"
+    depends_on: [kafka, iceberg-rest, connector-init]
+    environment:
+      AWS_ACCESS_KEY_ID: admin
+      AWS_SECRET_ACCESS_KEY: password
+      AWS_REGION: us-east-1
+    volumes:
+      - ./spark/scd2_job.py:/app/scd2_job.py:ro
+      - spark-checkpoints:/checkpoints
+    command: >
+      /opt/spark/bin/spark-submit --master local[2]
+      --conf spark.jars.ivy=/tmp/ivy
+      --packages org.apache.iceberg:iceberg-spark-runtime-3.5_2.12:1.6.1,org.apache.iceberg:iceberg-aws-bundle:1.6.1,org.apache.spark:spark-sql-kafka-0-10_2.12:3.5.3
+      --conf spark.sql.extensions=org.apache.iceberg.spark.extensions.IcebergSparkSessionExtensions
+      --conf spark.sql.catalog.lake=org.apache.iceberg.spark.SparkCatalog
+      --conf spark.sql.catalog.lake.type=rest
+      --conf spark.sql.catalog.lake.uri=http://iceberg-rest:8181
+      --conf spark.sql.catalog.lake.warehouse=s3://warehouse/
+      --conf spark.sql.catalog.lake.io-impl=org.apache.iceberg.aws.s3.S3FileIO
+      --conf spark.sql.catalog.lake.s3.endpoint=http://minio:9000
+      --conf spark.sql.catalog.lake.s3.path-style-access=true
+      --conf spark.sql.catalog.lake.client.region=us-east-1
+      /app/scd2_job.py
+
+  trino:
+    image: trinodb/trino:455
+    depends_on: [iceberg-rest]
+    ports: ["8080:8080"]
+    volumes:
+      - ./trino/catalog:/etc/trino/catalog:ro
+
+volumes:
+  minio-data:
+  spark-checkpoints:
